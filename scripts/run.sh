@@ -4,6 +4,7 @@ set -euo pipefail
 
 PROJECT="$(cd "$(dirname "$0")/.." && pwd)"
 BINARY="vec_add"
+REMOTE_DIR="/data/local/tmp/learningCL"
 N="${1:-1048576}"
 OUT="$PROJECT/data/output_${N}.csv"
 
@@ -41,14 +42,15 @@ cmake --build . 2>&1
 # Push
 echo ""
 echo "=== Push ==="
-adb push "$PROJECT/build/$BINARY" "/data/local/tmp/$BINARY"
-adb shell "chmod +x /data/local/tmp/$BINARY"
+adb shell "mkdir -p $REMOTE_DIR"
+adb push "$PROJECT/build/$BINARY" "$REMOTE_DIR/$BINARY"
+adb shell "chmod +x $REMOTE_DIR/$BINARY"
 
 # Run
 echo ""
 echo "=== Run ==="
-REMOTE_OUT="/data/local/tmp/result_${N}.csv"
-adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/$BINARY $N $REMOTE_OUT"
+REMOTE_OUT="$REMOTE_DIR/result_${N}.csv"
+adb shell "LD_LIBRARY_PATH=/vendor/lib64 $REMOTE_DIR/$BINARY $N $REMOTE_OUT"
 
 # Pull
 echo ""

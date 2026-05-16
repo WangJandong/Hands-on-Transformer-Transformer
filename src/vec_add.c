@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <CL/cl.h>
+#include "compat.h"
 
 #define CHECK_CL(err, msg) do { \
     if (err != CL_SUCCESS) { \
