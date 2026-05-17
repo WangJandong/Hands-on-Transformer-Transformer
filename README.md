@@ -29,11 +29,11 @@ with performance analysis and documentation.
 
 ```bash
 # 1. Join model file from chunks
-bash scripts/join_model.sh
-# This creates weights/model.bin (~366MB) from the split chunks
+bash phase2_transformer/scripts/join_model.sh
+# This creates phase2_transformer/weights/model.bin (~366MB) from the split chunks
 
 # 2. Push model to device
-adb push weights/model.bin /data/local/tmp/learningCL/
+adb push phase2_transformer/weights/model.bin /data/local/tmp/learningCL/
 
 # 3. Build for Android
 mkdir -p build && cd build
@@ -56,12 +56,12 @@ Expected output: `Total inference: ~740 ms` (your device may vary)
 
 ```bash
 # Export PyTorch checkpoint to flat weights
-python3 scripts/export_weights.py /path/to/checkpoint.pt --out_dir weights/
+python3 phase2_transformer/scripts/export_weights.py /path/to/checkpoint.pt --out_dir phase2_transformer/weights/
 
-# The script exports ~260 .bin files + weights.map + model.bin (concatenated)
+# The script exports ~260 .bin files + model.bin
 
 # Push model to device
-adb push weights/model.bin /data/local/tmp/learningCL/
+adb push phase2_transformer/weights/model.bin /data/local/tmp/learningCL/
 
 # Run with your model
 adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/learningCL/t18_optimize 32"
@@ -73,58 +73,67 @@ adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/learningCL/t18_optimize
 
 ```
 infer/
-├── include/                    # Headers
-│   ├── CL/                     # Khronos OpenCL headers (in-tree, no SDK needed)
-│   ├── compat.h                # Cross-platform OpenCL abstraction (macOS 1.2 / Android 3.0)
-│   ├── transformer.h           # Model config + utilities
-│   └── transform_kernels.h     # Shared OpenCL kernel source strings
-├── lib/                        # libOpenCL.so pulled from device
-├── src/
-│   ├── vec_add.c               # Hello World: vector addition
-│   ├── 01_local_memory.c       # Local memory tiling
-│   ├── 02_pipeline.c           # Multi-kernel pipeline
-│   ├── 03_tuning.c             # Auto-tuning framework
-│   ├── 04_int8_vs_fp16.c       # INT8 / FP16 precision comparison
-│   └── transformer/
-│       ├── 01_gemm.c           # Phase 1: Core primitives
-│       ├── 02_elementwise.c    #   GEMM (naive→tiled→vec4), bias, ReLU, GELU
-│       ├── 03_softmax.c        #   Softmax (3-pass vs fused)
-│       ├── 04_layernorm.c      #   LayerNorm (3-pass vs fused)
-│       ├── 05_linear.c         # Phase 2: Layer components
-│       ├── 06_attention.c      #   Linear, Attention, MHA, FFN
-│       ├── 07_mha.c            #
-│       ├── 08_ffn.c            #
-│       ├── 09_gemm_nt.c        # Phase 2b: Auxiliary modules
-│       ├── 10_transpose.c      #   GEMM-NT, Transpose, Embedding, Mask ops
-│       ├── 11_embedding.c      #
-│       ├── 12_mask_ops.c       #
-│       ├── 13_gemm_opt.c       # Phase 2c: GEMM optimization deep-dive
-│       ├── 14_precision.c      #   FP32/FP16/INT8 precision analysis
-│       ├── 15_gemm_v2.c        #   llama.cpp-style large tile experiment
-│       ├── 16_assembly.c       # Phase 3: Full model assembly (baseline)
-│       ├── 17_kv_cache.c       #   Incremental decoder with KV cache (partial)
-│       └── 18_optimize.c       # Phase 4: Kernel caching optimization (37.5x)
-├── scripts/
-│   ├── run.sh                  # Build → push → run → pull workflow
-│   ├── pull.sh                 # Pull result data from device
-│   ├── export_weights.py       # PyTorch checkpoint → flat binary weights
-│   ├── verify_accuracy.py      # OpenCL vs PyTorch accuracy comparison
-│   └── debug_layers.py         # Per-layer PyTorch reference output
-├── docs/                       # Documentation
-│   ├── 00-overview.md          # OpenCL programming model overview
-│   ├── 01-local-memory.md      # Local memory and tiling
-│   ├── 02-pipeline.md          # Multi-kernel pipelining
-│   ├── 03-tuning.md            # Auto-tuning methodology
-│   ├── 04-int8-vs-fp16.md      # INT8 vs FP16 analysis
-│   ├── device-comparison.md    # Adreno 830 vs 740 benchmarks
-│   ├── phase1-baseline.md      # Phase 1: Core primitive performance
-│   ├── phase2-gemm-optimization.md  # Phase 2: GEMM optimization journey
-│   ├── phase3-precision.md     # Phase 3: FP32/FP16/INT8 comparison
-│   ├── phase4-assembly-report.md    # Phase 4: Full model assembly & verification
-│   └── phase4-optimization.md       # Phase 4: Kernel caching optimization
-├── CMakeLists.txt
-├── Makefile                    # Alternative build (macOS host OpenCL)
-├── CLAUDE.md                   # Claude Code project instructions
+├── include/                    # Shared: OpenCL headers + compat
+│   ├── CL/                     #   Khronos OpenCL headers (in-tree, no SDK needed)
+│   └── compat.h                #   Cross-platform OpenCL abstraction
+├── lib/                        # Shared: libOpenCL.so pulled from device
+│
+├── phase1_opencl/              # ===== Phase 1: OpenCL Basics =====
+│   ├── vec_add.c               #   Hello World: vector addition
+│   ├── 01_local_memory.c       #   Local memory tiling
+│   ├── 02_pipeline.c           #   Multi-kernel pipeline
+│   ├── 03_tuning.c             #   Auto-tuning framework
+│   ├── 04_int8_vs_fp16.c       #   INT8 / FP16 precision comparison
+│   └── docs/                   #   Phase 1 documentation
+│       ├── 00-overview.md      #     OpenCL programming model
+│       ├── 01-local-memory.md  #     Local memory and tiling
+│       ├── 02-pipeline.md      #     Multi-kernel pipelining
+│       ├── 03-tuning.md        #     Auto-tuning methodology
+│       └── 04-int8-vs-fp16.md  #     INT8 vs FP16 analysis
+│
+├── phase2_transformer/         # ===== Phase 2: Transformer =====
+│   ├── include/                #   Transformer-specific headers
+│   │   ├── transformer.h       #     Model config + utilities
+│   │   └── transform_kernels.h #     Shared OpenCL kernel sources
+│   ├── 01_gemm.c               #   GEMM (naive→tiled→vec4)
+│   ├── 02_elementwise.c        #   Bias, ReLU, GELU, residual
+│   ├── 03_softmax.c            #   Softmax (3-pass vs fused)
+│   ├── 04_layernorm.c          #   LayerNorm (3-pass vs fused)
+│   ├── 05_linear.c             #   Linear = GEMM + bias
+│   ├── 06_attention.c          #   Scaled dot-product attention
+│   ├── 07_mha.c                #   Multi-Head Attention
+│   ├── 08_ffn.c                #   Feed-Forward Network
+│   ├── 09_gemm_nt.c            #   GEMM NT (A × B^T)
+│   ├── 10_transpose.c          #   Matrix transpose
+│   ├── 11_embedding.c          #   Embedding + positional encoding
+│   ├── 12_mask_ops.c           #   Causal mask, padding mask
+│   ├── 13_gemm_opt.c           #   GEMM optimization deep-dive
+│   ├── 14_precision.c          #   FP32/FP16/INT8 comparison
+│   ├── 15_gemm_v2.c            #   llama.cpp-style large tile
+│   ├── 16_assembly.c           #   Full model assembly (baseline)
+│   ├── 17_kv_cache.c           #   KV cache incremental decoder
+│   ├── 18_optimize.c           #   Kernel caching (37.5x speedup)
+│   ├── scripts/                #   Python tooling
+│   │   ├── export_weights.py   #     PyTorch checkpoint → .bin
+│   │   ├── verify_accuracy.py  #     OpenCL vs PyTorch comparison
+│   │   ├── debug_layers.py     #     Per-layer reference output
+│   │   ├── join_model.sh       #     Recombine model chunks
+│   │   ├── run.sh              #     Build → push → run workflow
+│   │   └── pull.sh             #     Pull result data from device
+│   ├── weights/                #   Model weights (git chunks)
+│   └── docs/                   #   Phase 2 documentation
+│       ├── device-comparison.md     #   Adreno 830 vs 740
+│       ├── phase1-baseline.md       #   Core primitive perf
+│       ├── phase2-gemm-optimization.md  #   GEMM optimization
+│       ├── phase3-precision.md      #   FP32/FP16/INT8
+│       ├── phase4-assembly-report.md    #   Full model assembly
+│       └── phase4-optimization.md       #   Kernel caching
+│
+├── example/                    # Reference: llama.cpp OpenCL kernels
+├── CMakeLists.txt              # Build system (18 targets)
+├── Makefile                    # Alternative macOS build
+├── CLAUDE.md                   # Claude Code instructions
+├── LICENSE                     # MIT
 └── README.md                   # This file
 ```
 
@@ -158,7 +167,7 @@ Performance analysis reveals ~1,050 kernel compilations per forward pass (88% of
 | Full model (seq=32, optimized) | **0.74s** | — |
 | Est. generation throughput | ~51 tok/s | — |
 
-See [device-comparison.md](docs/device-comparison.md) and [phase4-optimization.md](docs/phase4-optimization.md) for details.
+See [device-comparison.md](phase2_transformer/docs/device-comparison.md) and [phase4-optimization.md](phase2_transformer/docs/phase4-optimization.md) for details.
 
 ---
 
@@ -180,17 +189,17 @@ See [device-comparison.md](docs/device-comparison.md) and [phase4-optimization.m
 
 | Document | Content |
 |----------|---------|
-| [00-overview](docs/00-overview.md) | OpenCL programming model, core concepts |
-| [01-local-memory](docs/01-local-memory.md) | Local memory tiling, workgroup design |
-| [02-pipeline](docs/02-pipeline.md) | Multi-kernel pipelining, event dependencies |
-| [03-tuning](docs/03-tuning.md) | Auto-tuning framework, tile size sweeps |
-| [04-int8-vs-fp16](docs/04-int8-vs-fp16.md) | Mixed precision on Adreno GPUs |
-| [device-comparison](docs/device-comparison.md) | Adreno 830 vs 740 benchmark comparison |
-| [phase1-baseline](docs/phase1-baseline.md) | Core primitive performance (GEMM, softmax, layernorm) |
-| [phase2-gemm-optimization](docs/phase2-gemm-optimization.md) | GEMM optimization deep-dive (tile sweeps, regTile, LM padding) |
-| [phase3-precision](docs/phase3-precision.md) | FP32/FP16/INT8 precision and performance |
-| [phase4-assembly-report](docs/phase4-assembly-report.md) | Full model assembly, 5 bugs found/fixed, accuracy verification |
-| [phase4-optimization](docs/phase4-optimization.md) | Hotspot analysis, kernel caching, 37.5x speedup |
+| [00-overview](phase1_opencl/docs/00-overview.md) | OpenCL programming model, core concepts |
+| [01-local-memory](phase1_opencl/docs/01-local-memory.md) | Local memory tiling, workgroup design |
+| [02-pipeline](phase1_opencl/docs/02-pipeline.md) | Multi-kernel pipelining, event dependencies |
+| [03-tuning](phase1_opencl/docs/03-tuning.md) | Auto-tuning framework, tile size sweeps |
+| [04-int8-vs-fp16](phase1_opencl/docs/04-int8-vs-fp16.md) | Mixed precision on Adreno GPUs |
+| [device-comparison](phase2_transformer/docs/device-comparison.md) | Adreno 830 vs 740 benchmark comparison |
+| [phase1-baseline](phase2_transformer/docs/phase1-baseline.md) | Core primitive performance (GEMM, softmax, layernorm) |
+| [phase2-gemm-optimization](phase2_transformer/docs/phase2-gemm-optimization.md) | GEMM optimization deep-dive (tile sweeps, regTile, LM padding) |
+| [phase3-precision](phase2_transformer/docs/phase3-precision.md) | FP32/FP16/INT8 precision and performance |
+| [phase4-assembly-report](phase2_transformer/docs/phase4-assembly-report.md) | Full model assembly, 5 bugs found/fixed, accuracy verification |
+| [phase4-optimization](phase2_transformer/docs/phase4-optimization.md) | Hotspot analysis, kernel caching, 37.5x speedup |
 
 ---
 

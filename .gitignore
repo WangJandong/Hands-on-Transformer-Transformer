@@ -6,8 +6,5 @@ example/
 # Debug and verification artifacts
 data/
 
-# Auto-generated during weight export
-weights/weights.map
-weights/weights_index.h
-weights/model.bin
-weights/*.bin
+# Root weights directory (model is in phase2_transformer/weights/)
+weights/

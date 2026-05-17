@@ -31,21 +31,29 @@ adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/learningCL/vec_add [N] 
 bash scripts/pull.sh [/data/local/tmp/learningCL/result.csv] [local_path.csv]
 ```
 
-## Project structure and constraints
+## Project structure
+
+```
+phase1_opencl/              # Phase 1: OpenCL Basics (5 programs)
+phase2_transformer/         # Phase 2: Transformer Inference (18 programs)
+  include/                  #   Transformer-specific headers
+  scripts/                  #   Python tooling + shell scripts
+  weights/                  #   Model weights (git chunks)
+  docs/                     #   Phase 2 documentation
+include/                    # Shared: CL headers + compat.h
+lib/                        # Shared: libOpenCL.so
+```
 
 - **Self-contained**: `include/CL/` (Khronos headers) and `lib/libOpenCL.so` (pulled from device) are in-tree. No system OpenCL SDK needed.
-- **CMakeLists.txt** targets OpenCL 3.0 (`CL_TARGET_OPENCL_VERSION=300`), matching the Adreno 830's full support.
-- **NDK required**: `run.sh` auto-detects NDK from `$NDK`, `~/Library/Android/sdk/ndk/*`, or `/tmp/ndk-mount`. Uses API 21 (arm64-v8a).
-- **Profiling queue**: The command queue is created with `CL_QUEUE_PROFILING_ENABLE` so kernel timing via `clGetEventProfilingInfo` works.
+- **CMakeLists.txt** targets OpenCL 3.0 (`CL_TARGET_OPENCL_VERSION=300`).
+- **NDK required**: Uses API 21 (arm64-v8a).
 - **Kernel source** is embedded as a C string in each source file, not loaded from `.cl` files.
-- **Output format**: stdout includes a `--- JSON ---` marker line for machine parsing, plus optional CSV export of full result arrays.
+- **Output format**: stdout includes a `--- JSON ---` marker line for machine parsing.
 
-## Adding a new kernel
+## Adding a new program
 
-1. Copy `src/vec_add.c` to `src/your_kernel.c`
-2. Replace `KERNEL_SRC` and the kernel name string
-3. Add `add_executable(your_kernel src/your_kernel.c)` + `target_link_libraries(your_kernel OpenCL)` to `CMakeLists.txt`
-4. Update `BINARY` in `scripts/run.sh` (or pass it as an argument)
+1. Copy an existing file in `phase1_opencl/` or `phase2_transformer/`
+2. Add `add_executable(name path/to/file.c)` + `target_link_libraries(name OpenCL)` to `CMakeLists.txt`
 
 ## Device reference
 
