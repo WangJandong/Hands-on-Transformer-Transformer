@@ -4,7 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-OpenCL GPU compute project targeting a Xiaomi 15 (SM8750 / Adreno 830 / OpenCL 3.0) over ADB. The workflow is: write kernel code locally → cross-compile to ARM64 Android → push/run on device → pull result data back for analysis on the host.
+OpenCL GPU compute project: hand-written Transformer inference on Qualcomm Adreno mobile GPUs. The workflow is: write kernel code locally → cross-compile to ARM64 Android via NDK → push/run on device over ADB → pull result data back for analysis on the host.
+
+Primary target: Motorola XT2301-5 (Snapdragon 8 Gen 2 / Adreno 740 / 6 CUs).
+
+See [README.md](README.md) for project overview and quick start.
 
 ## Build and run
 
