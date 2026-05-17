@@ -240,15 +240,17 @@ static void softmax_fused(cl_mem in, cl_mem out, int rows, int cols) {
 }
 
 // Embedding lookup + scale
+// weight is stored as [d_model, vocab_size] (transposed from PyTorch)
+// So weight[:, tok] gives the embedding vector for token tok
 static void embed(cl_mem weight, cl_mem tokens, cl_mem out,
                    int seq, float scale) {
-    // Simple kernel: out[i, :] = weight[token[i], :] * scale
     const char *kemb = "\n"
     "__kernel void embed_lookup(__global const float *weight,       \n"
     "    __global const int *tokens, __global float *out,           \n"
-    "    const int d_model, const float scale) {                    \n"
+    "    const int d_model, const int vocab, const float scale) {   \n"
     "    int pos = get_global_id(0); int dim = get_global_id(1);   \n"
-    "    int tok = tokens[pos]; out[pos*d_model+dim] = weight[tok*d_model+dim]*scale;\n"
+    "    int tok = tokens[pos];                                     \n"
+    "    out[pos*d_model+dim] = weight[dim*vocab+tok]*scale;       \n"
     "}\n";
     cl_program prog = build_prog(kemb, "");
     cl_int err; cl_kernel k = clCreateKernel(prog, "embed_lookup", &err);
@@ -256,8 +258,10 @@ static void embed(cl_mem weight, cl_mem tokens, cl_mem out,
     CHECK_CL(clSetKernelArg(k, 0, sizeof(cl_mem), &weight), "e0");
     CHECK_CL(clSetKernelArg(k, 1, sizeof(cl_mem), &tokens), "e1");
     CHECK_CL(clSetKernelArg(k, 2, sizeof(cl_mem), &out), "e2");
+    int vocab = VOCAB_SIZE;
     CHECK_CL(clSetKernelArg(k, 3, sizeof(int), &(int){D_MODEL}), "e3");
-    CHECK_CL(clSetKernelArg(k, 4, sizeof(float), &scale), "e4");
+    CHECK_CL(clSetKernelArg(k, 4, sizeof(int), &vocab), "e4");
+    CHECK_CL(clSetKernelArg(k, 5, sizeof(float), &scale), "e5");
     size_t g[2] = {align_up(seq, 16), align_up(D_MODEL, 16)};
     size_t l[2] = {16, 16};
     clEnqueueNDRangeKernel(queue, k, 2, NULL, g, l, 0, NULL, NULL);
@@ -430,6 +434,51 @@ static void encoder_layer(LayerParams *L, cl_mem x,
 }
 
 // ============================================================
+// Weight file loader (reads concatenated model.bin)
+// ============================================================
+static FILE *wfile = NULL;
+static int w_num = 0;
+static struct { char name[128]; uint64_t offset; uint64_t size; } *wtab = NULL;
+
+static void weights_open(const char *path) {
+    wfile = fopen(path, "rb");
+    if (!wfile) { fprintf(stderr, "Cannot open %s\n", path); exit(1); }
+    fread(&w_num, 4, 1, wfile);
+    wtab = malloc(w_num * sizeof(*wtab));
+    for (int i = 0; i < w_num; i++) {
+        int nlen; fread(&nlen, 4, 1, wfile);
+        fread(wtab[i].name, 1, nlen, wfile); wtab[i].name[nlen] = 0;
+        fread(&wtab[i].offset, 8, 1, wfile);
+        fread(&wtab[i].size, 8, 1, wfile);
+    }
+    printf("Loaded weight index: %d parameters\n", w_num);
+}
+
+static cl_mem load_weight(const char *name) {
+    for (int i = 0; i < w_num; i++) {
+        if (strcmp(wtab[i].name, name) == 0) {
+            size_t n_floats = wtab[i].size / 4;
+            float *h = malloc(wtab[i].size);
+            fseeko(wfile, wtab[i].offset, SEEK_SET);
+            fread(h, 1, wtab[i].size, wfile);
+            cl_int err;
+            cl_mem d = clCreateBuffer(ctx, CL_MEM_READ_ONLY, wtab[i].size, NULL, &err);
+            CHECK_CL(err, name);
+            clEnqueueWriteBuffer(queue, d, CL_TRUE, 0, wtab[i].size, h, 0, NULL, NULL);
+            free(h);
+            return d;
+        }
+    }
+    fprintf(stderr, "Weight not found: %s\n", name); exit(1);
+    return 0;
+}
+
+// Build parameter name for a layer component
+static void param_name(char *buf, const char *prefix, int layer, const char *suffix) {
+    sprintf(buf, "%s.layers.%d.%s", prefix, layer, suffix);
+}
+
+// ============================================================
 // Helper: allocate and fill a buffer with random floats
 // ============================================================
 static cl_mem rand_buffer(size_t n_floats) {
@@ -499,12 +548,13 @@ int main(int argc, char **argv) {
     // ============================================================
     // Allocate model parameters
     // ============================================================
-    printf("Allocating model parameters...\n");
+    printf("Loading model weights from model.bin...\n");
+    weights_open("/data/local/tmp/learningCL/model.bin");
 
-    cl_mem embed_weight = rand_buffer(VOCAB_SIZE * D_MODEL); // shared src/tgt/output
-    cl_mem output_bias  = rand_buffer(VOCAB_SIZE);
+    cl_mem embed_weight = load_weight("src_embed.weight"); // [512, 32002] transposed
+    cl_mem output_bias  = load_weight("output_bias");      // [32002]
 
-    // Positional encoding table [MAX_SEQ, D_MODEL]
+    // Positional encoding table [MAX_SEQ, D_MODEL] — computed on the fly
     float *pe_host = malloc(MAX_SEQ * D_MODEL * sizeof(float));
     for (int p = 0; p < MAX_SEQ; p++)
         for (int d = 0; d < D_MODEL; d++) {
@@ -515,17 +565,52 @@ int main(int argc, char **argv) {
     clEnqueueWriteBuffer(queue, pe_table, CL_TRUE, 0, MAX_SEQ * D_MODEL * sizeof(float), pe_host, 0, NULL, NULL);
     free(pe_host);
 
-    // Encoder layers
+    // Encoder layers — load from checkpoint
     LayerParams enc_layers[ENC_LAYERS];
-    for (int i = 0; i < ENC_LAYERS; i++) alloc_layer(&enc_layers[i], 0);
+    char pn[256];
+    for (int i = 0; i < ENC_LAYERS; i++) {
+        LayerParams *L = &enc_layers[i];
+        param_name(pn, "transformer.encoder", i, "self_attn.in_proj_weight"); L->w_qkv = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "self_attn.in_proj_bias");   L->b_qkv = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "self_attn.out_proj.weight");L->w_out = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "self_attn.out_proj.bias"); L->b_out = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "norm1.weight");            L->ln1_w = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "norm1.bias");              L->ln1_b = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "norm2.weight");            L->ln2_w = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "norm2.bias");              L->ln2_b = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "linear1.weight");          L->w1 = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "linear1.bias");            L->b1 = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "linear2.weight");          L->w2 = load_weight(pn);
+        param_name(pn, "transformer.encoder", i, "linear2.bias");            L->b2 = load_weight(pn);
+    }
 
     // Decoder layers (with cross-attention)
     LayerParams dec_layers[DEC_LAYERS];
-    for (int i = 0; i < DEC_LAYERS; i++) alloc_layer(&dec_layers[i], 1);
+    for (int i = 0; i < DEC_LAYERS; i++) {
+        LayerParams *L = &dec_layers[i];
+        param_name(pn, "transformer.decoder", i, "self_attn.in_proj_weight"); L->w_qkv = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "self_attn.in_proj_bias");   L->b_qkv = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "self_attn.out_proj.weight");L->w_out = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "self_attn.out_proj.bias"); L->b_out = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "norm1.weight");            L->ln1_w = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "norm1.bias");              L->ln1_b = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "norm2.weight");            L->ln2_w = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "norm2.bias");              L->ln2_b = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "norm3.weight");            L->ln3_w = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "norm3.bias");              L->ln3_b = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "linear1.weight");          L->w1 = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "linear1.bias");            L->b1 = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "linear2.weight");          L->w2 = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "linear2.bias");            L->b2 = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "multihead_attn.in_proj_weight");L->w_qkv_cross = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "multihead_attn.in_proj_bias");  L->b_qkv_cross = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "multihead_attn.out_proj.weight");L->w_out_cross = load_weight(pn);
+        param_name(pn, "transformer.decoder", i, "multihead_attn.out_proj.bias"); L->b_out_cross = load_weight(pn);
+    }
 
-    // Final layer norm (decoder output)
-    cl_mem final_ln_w = rand_buffer(D_MODEL);
-    cl_mem final_ln_b = rand_buffer(D_MODEL);
+    // Final norms
+    cl_mem final_ln_w = load_weight("transformer.encoder.norm.weight");
+    cl_mem final_ln_b = load_weight("transformer.encoder.norm.bias");
 
     // Scratch buffers
     int n_elt = seq * D_MODEL;
@@ -613,20 +698,14 @@ int main(int argc, char **argv) {
         residual_add(tmp_attn, tmp_norm, tmp_attn, n_elt);
     }
 
-    // Final LayerNorm
+    // Final LayerNorm (decoder norm)
     layernorm(tmp_attn, final_ln_w, final_ln_b, tmp_norm, seq, D_MODEL);
 
-    // Output projection: logits = tmp_norm × embed_weight^T + output_bias
-    // embed_weight is [vocab, d_model], we need [d_model, vocab] as B in GEMM
-    // Actually: logits[M, N] = tmp_norm[M, E] × embed_weight^T[E, V]
-    // = tmp_norm[M, E] × embed_weight[V, E]^T
-    // Use our gemm_nt kernel concept: C = A × B^T where B is embed_weight
-    // For now, use regular GEMM: C = A × B where B = embed_weight^T
-    // We'd need to transpose. Simplified: just use regular GEMM with
-    // B = embed_weight treated as [E, V] — but it's stored as [V, E]!
-    // Workaround: read embed_weight as [V, E] and do gemm_nt
-    // For this test, just do a simple matrix copy as placeholder
-    printf("  Decoder done.\n");
+    // Output projection: logits = tmp_norm × embed_weight + output_bias
+    // embed_weight is [d_model, vocab] (transposed from PyTorch)
+    // GEMM: logits[seq, vocab] = tmp_norm[seq, d_model] × embed_weight[d_model, vocab]
+    linear(tmp_norm, embed_weight, output_bias, logits_buf, seq, D_MODEL, VOCAB_SIZE);
+    printf("  Decoder + output projection done.\n");
 
     // ============================================================
     // Performance Summary
