@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include "transformer.h"
 #include "transform_kernels.h"
 
@@ -328,20 +329,20 @@ static void qk_transpose(cl_mem Q, cl_mem Kbuf, cl_mem scores,
 static void mha_forward(cl_mem qkv, cl_mem out,
                          cl_mem head_q, cl_mem head_k, cl_mem head_v,
                          cl_mem scores, cl_mem probs,
-                         int seq) {
+                         int seq, int causal) {
     int E = D_MODEL, H = NHEAD, D = D_K;
+    int stride_qkv = 3 * E;  // fused QKV buffer has 3*E columns per row
     float scale = 1.0f / sqrtf((float)D);
-    int head_elts = seq * D;
 
     for (int h = 0; h < H; h++) {
         // Extract head h Q/K/V from interleaved QKV [seq, 3*E]
         const char *kextract = "\n"
         "__kernel void extract_head(__global const float *qkv,              \n"
-        "    __global float *head_buf, const int seq, const int E,         \n"
+        "    __global float *head_buf, const int seq, const int stride,    \n"
         "    const int h_idx, const int D, const int offset) {             \n"
         "    int s = get_global_id(0); int d = get_global_id(1);          \n"
         "    if (s >= seq || d >= D) return;                               \n"
-        "    head_buf[s*D+d] = qkv[s*E + offset + h_idx*D + d];           \n"
+        "    head_buf[s*D+d] = qkv[s*stride + offset + h_idx*D + d];     \n"
         "}\n";
         cl_program pe = build_prog(kextract, "");
         cl_int err; cl_kernel ke = clCreateKernel(pe, "extract_head", &err);
@@ -352,7 +353,7 @@ static void mha_forward(cl_mem qkv, cl_mem out,
         int off = 0;
         clSetKernelArg(ke, 0, sizeof(cl_mem), &qkv);
         clSetKernelArg(ke, 1, sizeof(cl_mem), &head_q);
-        clSetKernelArg(ke, 2, sizeof(int), &seq); clSetKernelArg(ke, 3, sizeof(int), &E);
+        clSetKernelArg(ke, 2, sizeof(int), &seq); clSetKernelArg(ke, 3, sizeof(int), &stride_qkv);
         clSetKernelArg(ke, 4, sizeof(int), &h_idx); clSetKernelArg(ke, 5, sizeof(int), &Dv);
         clSetKernelArg(ke, 6, sizeof(int), &off);
         {size_t g[2]={align_up(seq,16),align_up(D,16)}; size_t l[2]={16,16};
@@ -373,6 +374,24 @@ static void mha_forward(cl_mem qkv, cl_mem out,
 
         // scores = Q × K^T / sqrt(D)
         qk_transpose(head_q, head_k, scores, seq, seq, D, scale);
+
+        // Apply causal mask: mask out upper triangle (col > row) with -inf
+        if (causal) {
+            const char *kmask = "\n"
+            "__kernel void causal_mask(__global float *scores, const int S) {\n"
+            "    int r = get_global_id(0); int c = get_global_id(1);          \n"
+            "    if (c > r) scores[r*S + c] = -INFINITY;                      \n"
+            "}\n";
+            cl_program pm = build_prog(kmask, "");
+            cl_int em; cl_kernel km = clCreateKernel(pm, "causal_mask", &em);
+            CHECK_CL(em, "km");
+            clSetKernelArg(km, 0, sizeof(cl_mem), &scores);
+            clSetKernelArg(km, 1, sizeof(int), &seq);
+            size_t gm[2] = {align_up(seq, 16), align_up(seq, 16)};
+            size_t lm[2] = {16, 16};
+            clEnqueueNDRangeKernel(queue, km, 2, NULL, gm, lm, 0, NULL, NULL);
+            clReleaseKernel(km); clReleaseProgram(pm);
+        }
 
         // softmax per row
         softmax_fused(scores, probs, seq, seq);
@@ -403,6 +422,49 @@ static void mha_forward(cl_mem qkv, cl_mem out,
 }
 
 // ============================================================
+// Cross-Attention forward (Q from decoder, K/V from encoder)
+// Projects Q, K, V separately, fuses into [seq, 3E] QKV, then uses mha_forward
+// ============================================================
+static void cross_attn_forward(cl_mem Q_buf, cl_mem K_buf, cl_mem V_buf,
+                                cl_mem fused_qkv, cl_mem out,
+                                cl_mem head_q, cl_mem head_k, cl_mem head_v,
+                                cl_mem scores, cl_mem probs,
+                                int seq_q, int seq_kv) {
+    int E = D_MODEL;
+    // Fuse Q[seq_q, E], K[seq_kv, E], V[seq_kv, E] -> fused[seq_q, 3E]
+    // NOTE: this assumes seq_q == seq_kv for the fused buffer approach.
+    // For now teacher-forcing uses equal lengths; KV cache will handle variable.
+    const char *kfuse = "\n"
+    "__kernel void fuse_qkv(__global const float *Q, __global const float *K,  \n"
+    "    __global const float *V, __global float *fused,                       \n"
+    "    const int E, const int seq_kv) {                                      \n"
+    "    int s = get_global_id(0); int c = get_global_id(1);                  \n"
+    "    if (c < E) fused[s*3*E + c] = Q[s*E + c];                            \n"
+    "    else if (c < 2*E) fused[s*3*E + c] = K[s*E + c - E];                \n"
+    "    else fused[s*3*E + c] = V[s*E + c - 2*E];                            \n"
+    "}\n";
+    cl_program pf = build_prog(kfuse, "");
+    cl_int err; cl_kernel kf = clCreateKernel(pf, "fuse_qkv", &err);
+    CHECK_CL(err, "kf");
+    clSetKernelArg(kf, 0, sizeof(cl_mem), &Q_buf);
+    clSetKernelArg(kf, 1, sizeof(cl_mem), &K_buf);
+    clSetKernelArg(kf, 2, sizeof(cl_mem), &V_buf);
+    clSetKernelArg(kf, 3, sizeof(cl_mem), &fused_qkv);
+    clSetKernelArg(kf, 4, sizeof(int), &E);
+    int kv_len = seq_kv;
+    clSetKernelArg(kf, 5, sizeof(int), &kv_len);
+    size_t g[2] = {align_up(seq_q, 16), align_up(3*E, 16)};
+    size_t l[2] = {16, 16};
+    clEnqueueNDRangeKernel(queue, kf, 2, NULL, g, l, 0, NULL, NULL);
+    clReleaseKernel(kf); clReleaseProgram(pf);
+
+    // Reuse mha_forward on the fused QKV
+    mha_forward(fused_qkv, out, head_q, head_k, head_v, scores, probs, seq_q, 0);
+}
+
+static void save_buf(const char *fname, cl_mem buf, size_t n_floats);
+
+// ============================================================
 // Encoder layer (pre-norm)
 //   x = x + self_attn(norm1(x))
 //   x = x + ffn(norm2(x))
@@ -414,16 +476,17 @@ static void encoder_layer(LayerParams *L, cl_mem x,
                            cl_mem tmp_norm,
                            cl_mem head_q, cl_mem head_k, cl_mem head_v,
                            cl_mem scores, cl_mem probs,
-                           int seq) {
+                           int seq, int layer_idx) {
     int E = D_MODEL;
     int n_elt = seq * E;
 
     // --- Self-attention block ---
     layernorm(x, L->ln1_w, L->ln1_b, tmp_norm, seq, E);
     linear(tmp_norm, L->w_qkv, L->b_qkv, tmp_qkv, seq, E, 3*E);
-    mha_forward(tmp_qkv, tmp_attn, head_q, head_k, head_v, scores, probs, seq);
-    linear(tmp_attn, L->w_out, L->b_out, tmp_attn, seq, E, E);
-    residual_add(x, tmp_attn, x, n_elt);
+    mha_forward(tmp_qkv, tmp_attn, head_q, head_k, head_v, scores, probs, seq, 0);
+    // out_proj: use tmp_qkv as output to avoid in-place GEMM race condition
+    linear(tmp_attn, L->w_out, L->b_out, tmp_qkv, seq, E, E);
+    residual_add(x, tmp_qkv, x, n_elt);
 
     // --- FFN block ---
     layernorm(x, L->ln2_w, L->ln2_b, tmp_norm, seq, E);
@@ -471,6 +534,74 @@ static cl_mem load_weight(const char *name) {
     }
     fprintf(stderr, "Weight not found: %s\n", name); exit(1);
     return 0;
+}
+
+// Debug: save CL buffer to binary file
+static void save_buf(const char *fname, cl_mem buf, size_t n_floats) {
+    float *h = malloc(n_floats * sizeof(float));
+    clEnqueueReadBuffer(queue, buf, CL_TRUE, 0, n_floats * sizeof(float), h, 0, NULL, NULL);
+    char path[256];
+    snprintf(path, sizeof(path), "/data/local/tmp/learningCL/%s", fname);
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(h, sizeof(float), n_floats, f); fclose(f); }
+    free(h);
+}
+
+// ============================================================
+// Split cross-attention in_proj_weight [E, 3E] into W_q[E,E], W_k[E,E], W_v[E,E]
+// and in_proj_bias [3E] into b_q[E], b_k[E], b_v[E].
+// Reads back from device, splits on host, re-uploads as separate buffers.
+// ============================================================
+typedef struct {
+    cl_mem w_q, w_k, w_v;
+    cl_mem b_q, b_k, b_v;
+} CrossAttnWeights;
+
+static void split_cross_weights(cl_mem w_full, cl_mem b_full, CrossAttnWeights *cw) {
+    int E = D_MODEL;
+    size_t w_bytes = (size_t)3 * E * E * sizeof(float);
+    size_t b_bytes = (size_t)3 * E * sizeof(float);
+
+    float *wh = malloc(w_bytes);
+    float *bh = malloc(b_bytes);
+    clEnqueueReadBuffer(queue, w_full, CL_TRUE, 0, w_bytes, wh, 0, NULL, NULL);
+    clEnqueueReadBuffer(queue, b_full, CL_TRUE, 0, b_bytes, bh, 0, NULL, NULL);
+
+    // Extract W_q = cols [0..E-1], W_k = cols [E..2E-1], W_v = cols [2E..3E-1]
+    float *wq = malloc((size_t)E * E * sizeof(float));
+    float *wk = malloc((size_t)E * E * sizeof(float));
+    float *wv = malloc((size_t)E * E * sizeof(float));
+    float *bq = malloc(E * sizeof(float));
+    float *bk = malloc(E * sizeof(float));
+    float *bv = malloc(E * sizeof(float));
+
+    for (int r = 0; r < E; r++) {
+        for (int c = 0; c < E; c++) {
+            wq[r * E + c] = wh[r * (3 * E) + c];
+            wk[r * E + c] = wh[r * (3 * E) + c + E];
+            wv[r * E + c] = wh[r * (3 * E) + c + 2 * E];
+        }
+        bq[r] = bh[r];
+        bk[r] = bh[r + E];
+        bv[r] = bh[r + 2 * E];
+    }
+
+    cl_int err;
+    cw->w_q = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)E * E * sizeof(float), NULL, &err); CHECK_CL(err, "cwq");
+    cw->w_k = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)E * E * sizeof(float), NULL, &err); CHECK_CL(err, "cwk");
+    cw->w_v = clCreateBuffer(ctx, CL_MEM_READ_ONLY, (size_t)E * E * sizeof(float), NULL, &err); CHECK_CL(err, "cwv");
+    cw->b_q = clCreateBuffer(ctx, CL_MEM_READ_ONLY, E * sizeof(float), NULL, &err); CHECK_CL(err, "cbq");
+    cw->b_k = clCreateBuffer(ctx, CL_MEM_READ_ONLY, E * sizeof(float), NULL, &err); CHECK_CL(err, "cbk");
+    cw->b_v = clCreateBuffer(ctx, CL_MEM_READ_ONLY, E * sizeof(float), NULL, &err); CHECK_CL(err, "cbv");
+
+    clEnqueueWriteBuffer(queue, cw->w_q, CL_TRUE, 0, (size_t)E * E * sizeof(float), wq, 0, NULL, NULL);
+    clEnqueueWriteBuffer(queue, cw->w_k, CL_TRUE, 0, (size_t)E * E * sizeof(float), wk, 0, NULL, NULL);
+    clEnqueueWriteBuffer(queue, cw->w_v, CL_TRUE, 0, (size_t)E * E * sizeof(float), wv, 0, NULL, NULL);
+    clEnqueueWriteBuffer(queue, cw->b_q, CL_TRUE, 0, E * sizeof(float), bq, 0, NULL, NULL);
+    clEnqueueWriteBuffer(queue, cw->b_k, CL_TRUE, 0, E * sizeof(float), bk, 0, NULL, NULL);
+    clEnqueueWriteBuffer(queue, cw->b_v, CL_TRUE, 0, E * sizeof(float), bv, 0, NULL, NULL);
+
+    free(wh); free(bh); free(wq); free(wk); free(wv); free(bq); free(bk); free(bv);
 }
 
 // Build parameter name for a layer component
@@ -541,10 +672,6 @@ int main(int argc, char **argv) {
     cl_uint cu; clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cu), &cu, NULL);
     printf("Device: %s | CUs: %u\n\n", dev_name, cu);
 
-    // Timestamps for profiling
-    cl_event evt_start, evt_end;
-    cl_ulong t0, t1;
-
     // ============================================================
     // Allocate model parameters
     // ============================================================
@@ -608,9 +735,17 @@ int main(int argc, char **argv) {
         param_name(pn, "transformer.decoder", i, "multihead_attn.out_proj.bias"); L->b_out_cross = load_weight(pn);
     }
 
+    // Split cross-attention in_proj_weight [E,3E] → W_q[E,E], W_k[E,E], W_v[E,E]
+    CrossAttnWeights cross_w[DEC_LAYERS];
+    for (int i = 0; i < DEC_LAYERS; i++) {
+        split_cross_weights(dec_layers[i].w_qkv_cross, dec_layers[i].b_qkv_cross, &cross_w[i]);
+    }
+
     // Final norms
     cl_mem final_ln_w = load_weight("transformer.encoder.norm.weight");
     cl_mem final_ln_b = load_weight("transformer.encoder.norm.bias");
+    cl_mem dec_final_ln_w = load_weight("transformer.decoder.norm.weight");
+    cl_mem dec_final_ln_b = load_weight("transformer.decoder.norm.bias");
 
     // Scratch buffers
     int n_elt = seq * D_MODEL;
@@ -628,12 +763,36 @@ int main(int argc, char **argv) {
     cl_mem probs  = clCreateBuffer(ctx, CL_MEM_READ_WRITE, scores_size * sizeof(float), NULL, &(cl_int){0});
     cl_mem encoder_out = clCreateBuffer(ctx, CL_MEM_READ_WRITE, n_elt * sizeof(float), NULL, &(cl_int){0});
     cl_mem logits_buf  = clCreateBuffer(ctx, CL_MEM_READ_WRITE, seq * VOCAB_SIZE * sizeof(float), NULL, &(cl_int){0});
+    // Cross-attention buffers: Q/K/V projections + fused QKV
+    cl_mem q_cross = clCreateBuffer(ctx, CL_MEM_READ_WRITE, n_elt * sizeof(float), NULL, &(cl_int){0});
+    cl_mem k_cross = clCreateBuffer(ctx, CL_MEM_READ_WRITE, n_elt * sizeof(float), NULL, &(cl_int){0});
+    cl_mem v_cross = clCreateBuffer(ctx, CL_MEM_READ_WRITE, n_elt * sizeof(float), NULL, &(cl_int){0});
+    cl_mem fused_qkv_cross = clCreateBuffer(ctx, CL_MEM_READ_WRITE, seq * 3 * D_MODEL * sizeof(float), NULL, &(cl_int){0});
 
-    // Input: random token IDs
-    int *token_ids = malloc(seq * sizeof(int));
-    for (int i = 0; i < seq; i++) token_ids[i] = 1 + (rand() % (VOCAB_SIZE - 2)); // avoid pad(0) and special tokens
-    cl_mem d_tokens = clCreateBuffer(ctx, CL_MEM_READ_ONLY, seq * sizeof(int), NULL, &(cl_int){0});
-    clEnqueueWriteBuffer(queue, d_tokens, CL_TRUE, 0, seq * sizeof(int), token_ids, 0, NULL, NULL);
+    // Input source tokens: try reading from ref file, otherwise random
+    int *src_tokens = malloc(seq * sizeof(int));
+    int *tgt_tokens = malloc(seq * sizeof(int));
+    FILE *fsrc = fopen("/data/local/tmp/learningCL/ref_src_ids.bin", "rb");
+    FILE *ftgt = fopen("/data/local/tmp/learningCL/ref_tgt_ids.bin", "rb");
+    if (fsrc && ftgt) {
+        fread(src_tokens, 4, seq, fsrc);
+        fread(tgt_tokens, 4, seq, ftgt);
+        fclose(fsrc); fclose(ftgt);
+        printf("Loaded reference input tokens from files.\n");
+    } else {
+        if (fsrc) fclose(fsrc);
+        if (ftgt) fclose(ftgt);
+        for (int i = 0; i < seq; i++) src_tokens[i] = 1 + (rand() % (VOCAB_SIZE - 2));
+        for (int i = 0; i < seq; i++) tgt_tokens[i] = 1 + (rand() % (VOCAB_SIZE - 2));
+        printf("Using random input tokens (ref files not found).\n");
+    }
+    printf("src[0..7]: [%d,%d,%d,%d,%d,%d,%d,%d]\n",
+           src_tokens[0],src_tokens[1],src_tokens[2],src_tokens[3],
+           src_tokens[4],src_tokens[5],src_tokens[6],src_tokens[7]);
+    cl_mem d_src_tokens = clCreateBuffer(ctx, CL_MEM_READ_ONLY, seq * sizeof(int), NULL, &(cl_int){0});
+    clEnqueueWriteBuffer(queue, d_src_tokens, CL_TRUE, 0, seq * sizeof(int), src_tokens, 0, NULL, NULL);
+    cl_mem d_tgt_tokens = clCreateBuffer(ctx, CL_MEM_READ_ONLY, seq * sizeof(int), NULL, &(cl_int){0});
+    clEnqueueWriteBuffer(queue, d_tgt_tokens, CL_TRUE, 0, seq * sizeof(int), tgt_tokens, 0, NULL, NULL);
 
     printf("Parameters allocated. Running inference...\n\n");
 
@@ -646,21 +805,35 @@ int main(int argc, char **argv) {
 
     // Embed + scale
     float embed_scale = sqrtf((float)D_MODEL);
-    embed(embed_weight, d_tokens, tmp_attn, seq, embed_scale);
-    // Add positional encoding
+    embed(embed_weight, d_src_tokens, tmp_attn, seq, embed_scale);
     add_pe(tmp_attn, pe_table, seq);
 
-    // 12 encoder layers
+    // Time encoder per-layer
+    clFinish(queue);
+    struct timespec t0, t1;
+    double enc_layer_ms[ENC_LAYERS];
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
     for (int l = 0; l < ENC_LAYERS; l++) {
+        struct timespec tl0, tl1;
+        clock_gettime(CLOCK_MONOTONIC, &tl0);
         encoder_layer(&enc_layers[l], tmp_attn, tmp_qkv, tmp_norm, tmp_ff, encoder_out,
-                       head_q, head_k, head_v, scores, probs, seq);
+                       head_q, head_k, head_v, scores, probs, seq, l);
+        clFinish(queue);
+        clock_gettime(CLOCK_MONOTONIC, &tl1);
+        enc_layer_ms[l] = (tl1.tv_sec - tl0.tv_sec) * 1000.0 + (tl1.tv_nsec - tl0.tv_nsec) / 1e6;
     }
 
-    // Final encoder LayerNorm (PyTorch nn.Transformer applies its own norm)
+    // Final encoder LayerNorm
     layernorm(tmp_attn, final_ln_w, final_ln_b, encoder_out, seq, D_MODEL);
 
     clFinish(queue);
-    printf("  Encoder done.\n");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double enc_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    printf("  Encoder done. (%.0f ms total)\n", enc_ms);
+    printf("  Per layer: ");
+    for (int l = 0; l < ENC_LAYERS; l++) printf("%.0f ", enc_layer_ms[l]);
+    printf("ms\n");
 
     // ============================================================
     // Decoder Forward (simplified: teacher-forcing, no KV cache yet)
@@ -668,44 +841,59 @@ int main(int argc, char **argv) {
     // In real inference, this would be incremental with KV cache
     // ============================================================
     printf("=== Decoder (6 layers) ===\n");
+    double dec_layer_ms[DEC_LAYERS];
+    clock_gettime(CLOCK_MONOTONIC, &t0);
 
-    // Embed decoder input (same token ids for test)
-    embed(embed_weight, d_tokens, tmp_attn, seq, embed_scale);
+    // Embed decoder input (use target token ids)
+    embed(embed_weight, d_tgt_tokens, tmp_attn, seq, embed_scale);
     add_pe(tmp_attn, pe_table, seq);
 
     // 6 decoder layers (self-attn + cross-attn + FFN, pre-norm)
     for (int l = 0; l < DEC_LAYERS; l++) {
+        struct timespec tl0, tl1;
+        clock_gettime(CLOCK_MONOTONIC, &tl0);
+
         // Self-attention: norm1 → QKV → MHA → out_proj → residual
         layernorm(tmp_attn, dec_layers[l].ln1_w, dec_layers[l].ln1_b, tmp_norm, seq, D_MODEL);
         linear(tmp_norm, dec_layers[l].w_qkv, dec_layers[l].b_qkv, tmp_qkv, seq, D_MODEL, 3*D_MODEL);
-        mha_forward(tmp_qkv, tmp_ff, head_q, head_k, head_v, scores, probs, seq);
-        linear(tmp_ff, dec_layers[l].w_out, dec_layers[l].b_out, tmp_ff, seq, D_MODEL, D_MODEL);
-        residual_add(tmp_attn, tmp_ff, tmp_attn, n_elt);
+        mha_forward(tmp_qkv, tmp_ff, head_q, head_k, head_v, scores, probs, seq, 1);
+        linear(tmp_ff, dec_layers[l].w_out, dec_layers[l].b_out, tmp_qkv, seq, D_MODEL, D_MODEL);
+        residual_add(tmp_attn, tmp_qkv, tmp_attn, n_elt);
 
-        // Cross-attention: norm2 → Q from decoder, KV from encoder
+        // Cross-attention
         layernorm(tmp_attn, dec_layers[l].ln2_w, dec_layers[l].ln2_b, tmp_norm, seq, D_MODEL);
-        // Cross QKV: Q from decoder (tmp_norm), K/V from encoder (encoder_out).
-        // For now, simplified: reuse encoder_out as KV, compute cross attention.
-        // Full implementation needs separate Q, K, V projections.
-        // Placeholder: just copy through.
-        residual_add(tmp_attn, tmp_norm, tmp_attn, n_elt);
+        linear(tmp_norm, cross_w[l].w_q, cross_w[l].b_q, q_cross, seq, D_MODEL, D_MODEL);
+        linear(encoder_out, cross_w[l].w_k, cross_w[l].b_k, k_cross, seq, D_MODEL, D_MODEL);
+        linear(encoder_out, cross_w[l].w_v, cross_w[l].b_v, v_cross, seq, D_MODEL, D_MODEL);
+        cross_attn_forward(q_cross, k_cross, v_cross, fused_qkv_cross, tmp_ff,
+                           head_q, head_k, head_v, scores, probs, seq, seq);
+        linear(tmp_ff, dec_layers[l].w_out_cross, dec_layers[l].b_out_cross, fused_qkv_cross, seq, D_MODEL, D_MODEL);
+        residual_add(tmp_attn, fused_qkv_cross, tmp_attn, n_elt);
 
-        // FFN: norm3 → linear1 → GELU → linear2 → residual
+        // FFN
         layernorm(tmp_attn, dec_layers[l].ln3_w, dec_layers[l].ln3_b, tmp_norm, seq, D_MODEL);
         linear(tmp_norm, dec_layers[l].w1, dec_layers[l].b1, tmp_ff, seq, D_MODEL, D_FF);
         gelu_act(tmp_ff, tmp_ff, seq * D_FF);
         linear(tmp_ff, dec_layers[l].w2, dec_layers[l].b2, tmp_norm, seq, D_FF, D_MODEL);
         residual_add(tmp_attn, tmp_norm, tmp_attn, n_elt);
+
+        clFinish(queue);
+        clock_gettime(CLOCK_MONOTONIC, &tl1);
+        dec_layer_ms[l] = (tl1.tv_sec - tl0.tv_sec) * 1000.0 + (tl1.tv_nsec - tl0.tv_nsec) / 1e6;
     }
 
     // Final LayerNorm (decoder norm)
-    layernorm(tmp_attn, final_ln_w, final_ln_b, tmp_norm, seq, D_MODEL);
+    layernorm(tmp_attn, dec_final_ln_w, dec_final_ln_b, tmp_norm, seq, D_MODEL);
 
     // Output projection: logits = tmp_norm × embed_weight + output_bias
     // embed_weight is [d_model, vocab] (transposed from PyTorch)
     // GEMM: logits[seq, vocab] = tmp_norm[seq, d_model] × embed_weight[d_model, vocab]
     linear(tmp_norm, embed_weight, output_bias, logits_buf, seq, D_MODEL, VOCAB_SIZE);
-    printf("  Decoder + output projection done.\n");
+    clFinish(queue);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double dec_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    double total_ms = enc_ms + dec_ms;
+    printf("  Decoder + output projection done. (%.1f ms)\n", dec_ms);
 
     // ============================================================
     // Performance Summary
@@ -714,31 +902,43 @@ int main(int argc, char **argv) {
     printf("  Model: E%d/D%d, d_model=%d, d_ff=%d, vocab=%d\n",
            ENC_LAYERS, DEC_LAYERS, D_MODEL, D_FF, VOCAB_SIZE);
     printf("  Total parameters: ~80M (~%.0f MB FP32)\n", 80.0f * 4);
-    printf("\n  Pipeline structure verified.\n");
-    printf("  Next steps:\n");
-    printf("    1. Implement proper MHA with head splitting\n");
-    printf("    2. Implement cross-attention\n");
-    printf("    3. Add incremental decoder with KV cache\n");
-    printf("    4. Load real weights from PyTorch checkpoint\n");
-    printf("    5. Measure end-to-end inference latency\n");
+    printf("  Seq length: %d\n", seq);
+    printf("\n  Encoder (%d layers): %.0f ms (%.0f ms/layer)\n", ENC_LAYERS, enc_ms, enc_ms/ENC_LAYERS);
+    printf("    Layers: ");
+    for (int l = 0; l < ENC_LAYERS; l++) printf("%.0f ", enc_layer_ms[l]);
+    printf("ms\n");
+    printf("  Decoder (%d layers): %.0f ms (%.0f ms/layer)\n", DEC_LAYERS, dec_ms, dec_ms/DEC_LAYERS);
+    printf("    Layers: ");
+    for (int l = 0; l < DEC_LAYERS; l++) printf("%.0f ", dec_layer_ms[l]);
+    printf("ms\n");
+    printf("  Total inference:     %.0f ms\n", total_ms);
 
     printf("\n--- JSON ---\n");
-    printf("{\"benchmark\":\"assembly\",\"seq\":%d,\"enc_layers\":%d,\"dec_layers\":%d}\n",
-           seq, ENC_LAYERS, DEC_LAYERS);
+    printf("{\"benchmark\":\"assembly\",\"seq\":%d,\"enc_layers\":%d,\"dec_layers\":%d,"
+           "\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f}\n",
+           seq, ENC_LAYERS, DEC_LAYERS, enc_ms, dec_ms, total_ms);
 
     // Cleanup
     clReleaseMemObject(embed_weight); clReleaseMemObject(output_bias);
     clReleaseMemObject(pe_table);
     for (int i = 0; i < ENC_LAYERS; i++) { /* cleanup params */ }
     clReleaseMemObject(final_ln_w); clReleaseMemObject(final_ln_b);
+    clReleaseMemObject(dec_final_ln_w); clReleaseMemObject(dec_final_ln_b);
     clReleaseMemObject(tmp_qkv); clReleaseMemObject(tmp_attn);
     clReleaseMemObject(tmp_ff); clReleaseMemObject(tmp_norm);
     clReleaseMemObject(head_q); clReleaseMemObject(head_k); clReleaseMemObject(head_v);
     clReleaseMemObject(scores); clReleaseMemObject(probs);
     clReleaseMemObject(encoder_out); clReleaseMemObject(logits_buf);
-    clReleaseMemObject(d_tokens);
+    clReleaseMemObject(q_cross); clReleaseMemObject(k_cross);
+    clReleaseMemObject(v_cross); clReleaseMemObject(fused_qkv_cross);
+    for (int i = 0; i < DEC_LAYERS; i++) {
+        clReleaseMemObject(cross_w[i].w_q); clReleaseMemObject(cross_w[i].w_k);
+        clReleaseMemObject(cross_w[i].w_v); clReleaseMemObject(cross_w[i].b_q);
+        clReleaseMemObject(cross_w[i].b_k); clReleaseMemObject(cross_w[i].b_v);
+    }
+    clReleaseMemObject(d_src_tokens); clReleaseMemObject(d_tgt_tokens);
     clReleaseCommandQueue(queue); clReleaseContext(ctx);
-    free(token_ids);
+    free(src_tokens); free(tgt_tokens);
     printf("\nDone.\n");
     return 0;
 }

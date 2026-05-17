@@ -46,7 +46,7 @@ TRANSPOSE_PATTERNS = [
 
 def needs_transpose(name):
     """Check if this parameter is a Linear/Embedding weight that needs transpose."""
-    if not name.endswith('.weight'):
+    if not (name.endswith('.weight') or name.endswith('_weight')):
         return False
     # Exclude LayerNorm weights (they are 1D)
     if 'norm' in name:

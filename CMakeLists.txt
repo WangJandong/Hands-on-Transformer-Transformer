@@ -48,14 +48,17 @@ add_executable(t13_gemm_opt   src/transformer/13_gemm_opt.c)
 add_executable(t14_precision  src/transformer/14_precision.c)
 add_executable(t15_gemm_v2    src/transformer/15_gemm_v2.c)
 add_executable(t16_assembly   src/transformer/16_assembly.c)
-# Phase 3: Assembly (coming next)
+add_executable(t17_kv_cache   src/transformer/17_kv_cache.c)
+add_executable(t18_optimize   src/transformer/18_optimize.c)
+# Phase 3: Assembly (KV cache added)
+# Phase 4: Optimizations
 # Phase 4: Optimizations (coming next)
 
 set(TRANSFORMER_TARGETS
     t01_gemm t02_elewise t03_softmax t04_layernorm
     t05_linear t06_attention t07_mha t08_ffn
     t09_gemm_nt t10_transpose t11_embedding t12_mask_ops
-    t13_gemm_opt t14_precision t15_gemm_v2 t16_assembly)
+    t13_gemm_opt t14_precision t15_gemm_v2 t16_assembly t17_kv_cache t18_optimize)
 
 foreach(tgt ${TRANSFORMER_TARGETS})
     target_link_libraries(${tgt} OpenCL)
