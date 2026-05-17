@@ -1,4 +1,4 @@
-# Local Memory
+# 局部内存（Local Memory）
 
 ## 内存层次
 

@@ -1,93 +1,98 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+这个文件为 Claude Code（claude.ai/code）提供项目指引。
 
-## Overview
+## 概述
 
-OpenCL GPU compute project: hand-written Transformer inference on Qualcomm Adreno mobile GPUs. The workflow is: write kernel code locally → cross-compile to ARM64 Android via NDK → push/run on device over ADB → pull result data back for analysis on the host.
+OpenCL GPU 计算项目：在 Qualcomm Adreno 移动 GPU 上手写 Transformer 推理。
+工作流程：本地写 kernel 代码 → NDK 交叉编译到 ARM64 Android → ADB 推送到设备 →
+运行 → 拉取结果数据回 host 分析。
 
-Primary target: Motorola XT2301-5 (Snapdragon 8 Gen 2 / Adreno 740 / 6 CUs).
+主要目标设备：Motorola XT2301-5（骁龙 8 Gen 2 / Adreno 740 / 6 CU）。
 
-See [README.md](README.md) for project overview and quick start.
+详见 [README.md](README.md)。
 
-## Build and run
+## 构建与运行
 
 ```bash
-# Full workflow: build → push → run → pull results
-bash scripts/run.sh [N]
+# 完整流程：编译 → 推送 → 运行 → 拉取结果
+bash phase2_transformer/scripts/run.sh [N]
 
-# Manual build only
+# 手动编译
 mkdir -p build && cd build
 cmake .. -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
          -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21 \
          -DCMAKE_BUILD_TYPE=Release
-cmake --build .
+cmake --build . --target t18_optimize
 
-# Run on device manually
-adb push build/vec_add /data/local/tmp/learningCL/ && adb shell "chmod +x /data/local/tmp/learningCL/vec_add"
-adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/learningCL/vec_add [N] [/data/local/tmp/learningCL/result.csv]"
+# 推送到设备
+adb push build/t18_optimize /data/local/tmp/learningCL/
+adb shell "chmod +x /data/local/tmp/learningCL/t18_optimize"
 
-# Pull data
-bash scripts/pull.sh [/data/local/tmp/learningCL/result.csv] [local_path.csv]
+# 运行
+adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/learningCL/t18_optimize [N]"
+
+# 拉取数据
+bash phase2_transformer/scripts/pull.sh [/data/local/tmp/learningCL/result.csv] [local.csv]
 ```
 
-## Project structure
+## 项目结构
 
 ```
-phase1_opencl/              # Phase 1: OpenCL Basics (5 programs)
-phase2_transformer/         # Phase 2: Transformer Inference (18 programs)
-  include/                  #   Transformer-specific headers
-  scripts/                  #   Python tooling + shell scripts
-  weights/                  #   Model weights (git chunks)
-  docs/                     #   Phase 2 documentation
-include/                    # Shared: CL headers + compat.h
-lib/                        # Shared: libOpenCL.so
+phase1_opencl/          # 阶段一：OpenCL 基础（5 个程序 + 5 篇文档）
+phase2_transformer/     # 阶段二：Transformer 推理（18 个程序 + 脚本 + 权重 + 文档）
+  include/              #   Transformer 专属头文件
+  scripts/              #   Python 工具 + shell 脚本
+  weights/              #   模型权重（git 分片）
+  docs/                 #   阶段二文档
+include/                # 共享：OpenCL 头文件 + compat.h
+lib/                    # 共享：libOpenCL.so
 ```
 
-- **Self-contained**: `include/CL/` (Khronos headers) and `lib/libOpenCL.so` (pulled from device) are in-tree. No system OpenCL SDK needed.
-- **CMakeLists.txt** targets OpenCL 3.0 (`CL_TARGET_OPENCL_VERSION=300`).
-- **NDK required**: Uses API 21 (arm64-v8a).
-- **Kernel source** is embedded as a C string in each source file, not loaded from `.cl` files.
-- **Output format**: stdout includes a `--- JSON ---` marker line for machine parsing.
+- **自包含**：`include/CL/`（Khronos 头文件）和 `lib/libOpenCL.so`（从设备提取）在项目内。不需要系统 OpenCL SDK。
+- **CMakeLists.txt** 面向 OpenCL 3.0（`CL_TARGET_OPENCL_VERSION=300`）。
+- **需要 NDK**：使用 API 21（arm64-v8a）。
+- **Kernel 源码**以 C 字符串形式嵌入在每个 .c 文件中，不从 .cl 文件加载。
+- **输出格式**：stdout 包含 `--- JSON ---` 标记行用于机器解析。
 
-## Adding a new program
+## 添加新程序
 
-1. Copy an existing file in `phase1_opencl/` or `phase2_transformer/`
-2. Add `add_executable(name path/to/file.c)` + `target_link_libraries(name OpenCL)` to `CMakeLists.txt`
+1. 复制 `phase1_opencl/` 或 `phase2_transformer/` 中已有的文件
+2. 在 `CMakeLists.txt` 中添加 `add_executable(name path/to/file.c)` 和 `target_link_libraries(name OpenCL)`
 
-## Device reference
+## 设备参考
 
-### Primary device (current)
+### 当前主力设备
 
-| Item | Detail |
-|------|--------|
-| Model | Motorola XT2301-5 |
-| Chip | Snapdragon 8 Gen 2 |
+| 项目 | 详情 |
+|------|------|
+| 型号 | Motorola XT2301-5 |
+| 芯片 | 骁龙 8 Gen 2 |
 | GPU | Qualcomm Adreno 740 |
 | OpenCL | 3.0 Adreno(TM) 740 |
-| Compute units | 6 |
-| Max workgroup | 1024 |
-| Global memory | 5.5 GB |
-| FP16 | `cl_khr_fp16` supported |
-| INT8 dot | `cl_qcom_dot_product8` supported |
-| ADB serial | `ZY22GCD284` |
+| 计算单元 | 6 |
+| 最大工作组 | 1024 |
+| 全局内存 | 5.5 GB |
+| FP16 | `cl_khr_fp16` 支持 |
+| INT8 dot | `cl_qcom_dot_product8` 支持 |
+| ADB 序列号 | `ZY22GCD284` |
 
-### Secondary device (previous)
+### 备用设备（上一台）
 
-| Item | Detail |
-|------|--------|
-| Model | Xiaomi 15 (24129PN74C) |
+| 项目 | 详情 |
+|------|------|
+| 型号 | 小米 15 (24129PN74C) |
 | GPU | Qualcomm Adreno 830 |
-| Compute units | 12 |
-| Global memory | ~5.4 GB |
-| ADB serial | `8d1292c6` |
+| 计算单元 | 12 |
+| 全局内存 | ~5.4 GB |
+| ADB 序列号 | `8d1292c6` |
 
-### Performance comparison
+### 性能对比
 
-See `docs/device-comparison.md` for detailed benchmarks.
-Quick reference (GEMM best, FP32):
+详见 `phase2_transformer/docs/device-comparison.md`。
+快速参考（GEMM 最佳，FP32）：
 
-| GPU | GFLOPS | CUs | GFLOPS/CU |
+| GPU | GFLOPS | CU | GFLOPS/CU |
 |-----|--------|-----|-----------|
 | Adreno 830 | 75.7 | 12 | 6.3 |
 | Adreno 740 | 26.4 | 6 | 4.4 |
