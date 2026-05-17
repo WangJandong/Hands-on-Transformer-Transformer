@@ -25,10 +25,17 @@ with performance analysis and documentation.
 | Android device | Qualcomm Adreno GPU with OpenCL 3.0 (Snapdragon 8 Gen 1/2/3, etc.) |
 | Python 3 | For weight export (PyTorch + numpy) |
 
-### Build & Run (30 seconds)
+### Build & Run (60 seconds)
 
 ```bash
-# 1. Build for Android
+# 1. Join model file from chunks
+bash scripts/join_model.sh
+# This creates weights/model.bin (~366MB) from the split chunks
+
+# 2. Push model to device
+adb push weights/model.bin /data/local/tmp/learningCL/
+
+# 3. Build for Android
 mkdir -p build && cd build
 cmake .. \
     -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
@@ -37,11 +44,9 @@ cmake .. \
     -DCMAKE_BUILD_TYPE=Release
 cmake --build . --target t18_optimize
 
-# 2. Push to device
+# 4. Push binary + run
 adb push t18_optimize /data/local/tmp/learningCL/
 adb shell "chmod +x /data/local/tmp/learningCL/t18_optimize"
-
-# 3. Run
 adb shell "LD_LIBRARY_PATH=/vendor/lib64 /data/local/tmp/learningCL/t18_optimize 32"
 ```
 
