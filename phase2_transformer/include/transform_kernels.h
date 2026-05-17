@@ -1,12 +1,12 @@
-// Shared OpenCL kernels for Transformer components (Phase 2+)
-// Include this header to get the core GEMM kernel used by all layers.
+// Transformer 组件共享 OpenCL kernel（阶段二及之后）
+// 包含此头文件以获取所有层使用的核心 GEMM kernel。
 #ifndef TRANSFORM_KERNELS_H
 #define TRANSFORM_KERNELS_H
 
 // ============================================================
-// Tiled GEMM — our best general-purpose matrix multiply
+// Tiled GEMM —— 我们最优的通用矩阵乘法
 // C[M,N] = A[M,K] × B[K,N]
-// Uses local memory tiling. TILE size set at compile time.
+// 使用局部内存 tiling。TILE 大小在编译时设置。
 // ============================================================
 #define KERNEL_GEMM_TILED \
 "__kernel void gemm_tiled(__global const float *A,                 \n" \
@@ -48,7 +48,7 @@
 "}                                                                 \n"
 
 // ============================================================
-// bias_add: out[i] = in[i] + bias[i % cols]
+// bias_add：out[i] = in[i] + bias[i % cols]
 // ============================================================
 #define KERNEL_BIAS_ADD \
 "__kernel void bias_add(__global const float *in,                  \n" \
@@ -71,7 +71,7 @@
 "}                                                                 \n"
 
 // ============================================================
-// residual_add: out = a + b
+// residual_add：out = a + b
 // ============================================================
 #define KERNEL_RESIDUAL_ADD \
 "__kernel void residual_add(__global const float *a,               \n" \
@@ -83,8 +83,8 @@
 "}                                                                 \n"
 
 // ============================================================
-// Fused softmax (one workgroup per row, local reduction)
-// Each thread handles cols/lsz elements, supporting cols up to 1024.
+// 融合 softmax（每行一个工作组，局部规约）
+// 每个线程处理 cols/lsz 个元素，支持最多 1024 列。
 // ============================================================
 #define KERNEL_SOFTMAX_FUSED \
 "__kernel void softmax_fused(__global const float *in,             \n" \
@@ -134,8 +134,8 @@
 "}                                                                 \n"
 
 // ============================================================
-// Fused LayerNorm (one workgroup per row, local reduction)
-// Each thread handles cols/lsz elements, supports cols up to 1024.
+// 融合 LayerNorm（每行一个工作组，局部规约）
+// 每个线程处理 cols/lsz 个元素，支持最多 1024 列。
 // ============================================================
 #define KERNEL_LAYERNORM_FUSED \
 "__kernel void layernorm_fused(__global const float *in,           \n" \

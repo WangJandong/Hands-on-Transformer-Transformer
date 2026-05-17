@@ -1,10 +1,10 @@
 // ============================================================
-// Phase 3b: Incremental Decoding with KV Cache
+// 阶段三补充：KV Cache 增量解码
 //
-// Greedy autoregressive decode with cached K,V per layer:
-//   - Encoder: run once (same as 16_assembly)
-//   - Decoder: one token per step, reuse past K/V
-//   - Each step: Q from new token, attn against all cached K/V
+// 贪心自回归解码，每层缓存 K、V：
+//   - 编码器：运行一次（与 16_assembly 相同）
+//   - 解码器：每步一个 token，复用过去的 K/V
+//   - 每步：Q 来自新 token，对所有缓存的 K/V 做注意力
 //
 // Usage: ./17_kv_cache [max_new_tokens]
 // ============================================================
@@ -32,7 +32,7 @@
 #define BOS_ID       32000   // zh→en direction token
 #define EOS_ID       2        // </s>
 
-// Per-layer parameter bytes (same as 16_assembly)
+// 每层参数字节数（与 16_assembly 相同）
 #define MHA_PARAM_BYTES  ((size_t)(4*D_MODEL*D_MODEL + 4*D_MODEL) * 4)
 #define FFN_PARAM_BYTES  ((size_t)(2*D_MODEL*D_FF + D_FF + D_MODEL) * 4)
 #define NORM2_PARAM_BYTES ((size_t)(4*D_MODEL) * 4)
@@ -46,7 +46,7 @@ typedef struct {
     cl_mem ln1_w, ln1_b;
     cl_mem ln2_w, ln2_b;
     cl_mem w1, b1, w2, b2;
-    // Cross-attention
+    // 交叉注意力
     cl_mem w_qkv_cross, b_qkv_cross;
     cl_mem w_out_cross, b_out_cross;
     cl_mem ln3_w, ln3_b;
@@ -57,7 +57,7 @@ typedef struct {
     cl_mem b_q, b_k, b_v;
 } CrossAttnWeights;
 
-// KV Cache: per-head K and V buffers, grows by one row each step
+// KV Cache：逐 head 的 K 和 V buffer，每步增长一行
 typedef struct {
     cl_mem self_k;   // [nhead * max_len * d_k]
     cl_mem self_v;
@@ -96,7 +96,7 @@ static cl_program build_prog(const char *src, const char *opts) {
     return p;
 }
 
-// ── GEMM (from 16_assembly) ──────────────────────────────────
+// ── GEMM（来自 16_assembly）──────────────────────────────────
 static void gemm(cl_mem A, cl_mem B, cl_mem C, int M, int N, int K) {
     const char *src = KERNEL_GEMM_TILED;
     char opts[64]; snprintf(opts, sizeof(opts), "-DTILE_Y=8 -DTILE_K=8 -DTILE_X=8");
@@ -136,7 +136,7 @@ static void linear(cl_mem x, cl_mem w, cl_mem b, cl_mem y, int M, int K, int N) 
     bias_add(y, b, y, M, N);
 }
 
-// ── GELU, residual, layernorm, softmax ───────────────────────
+// ── GELU、残差、层归一化、softmax ───────────────────────
 static void gelu_act(cl_mem in, cl_mem out, int n) {
     const char *kgelu = "\n"
     "__kernel void gelu(__global const float *in, __global float *out, const int n) {\n"
@@ -203,7 +203,7 @@ static void softmax_fused(cl_mem in, cl_mem out, int rows, int cols) {
     clReleaseKernel(k); clReleaseProgram(prog);
 }
 
-// ── Embedding + PE ───────────────────────────────────────────
+// ── 嵌入 + 位置编码 ───────────────────────────────────────────
 static void embed(cl_mem weight, cl_mem tokens, cl_mem out, int seq, float scale) {
     const char *kemb = "\n"
     "__kernel void embed_lookup(__global const float *weight,       \n"
@@ -248,7 +248,7 @@ static void add_pe(cl_mem x, cl_mem pe_table, int seq) {
     clReleaseKernel(k); clReleaseProgram(prog);
 }
 
-// ── Weight loading ───────────────────────────────────────────
+// ── 权重加载 ───────────────────────────────────────────
 static FILE *wfile = NULL;
 static int w_num = 0;
 static struct { char name[128]; uint64_t offset; uint64_t size; } *wtab = NULL;
@@ -289,10 +289,10 @@ static void param_name(char *buf, const char *prefix, int layer, const char *suf
     sprintf(buf, "%s.layers.%d.%s", prefix, layer, suffix);
 }
 
-// Load cross-attention weight and split on host side (avoids GPU readback)
+// 加载交叉注意力权重并在 host 端拆分（避免 GPU 读回）
 static void load_cross_weights(const char *name_w, const char *name_b, CrossAttnWeights *cw) {
     int E = D_MODEL;
-    // Find and load the full weight/bias from model.bin directly
+    // 从 model.bin 直接查找并加载完整 weight/bias
     float *wh = NULL, *bh = NULL;
     for (int i = 0; i < w_num; i++) {
         if (strcmp(wtab[i].name, name_w) == 0) {
@@ -335,9 +335,9 @@ static void load_cross_weights(const char *name_w, const char *name_b, CrossAttn
 }
 
 // ============================================================
-// Incremental MHA: Q from single new token, K/V from cache
-// head_q: [d_k] (1 token), cache_k: [len, d_k], cache_v: [len, d_k]
-// Returns output_h [d_k]
+// 增量 MHA：Q 来自单个新 token，K/V 来自缓存
+// head_q：[d_k]（1 个 token），cache_k：[len, d_k]，cache_v：[len, d_k]
+// 返回 output_h [d_k]
 // ============================================================
 static void incremental_mha_head(cl_mem head_q, cl_mem cache_k, cl_mem cache_v,
                                   cl_mem scores, cl_mem probs, cl_mem out_h,
@@ -366,10 +366,10 @@ static void incremental_mha_head(cl_mem head_q, cl_mem cache_k, cl_mem cache_v,
     clEnqueueNDRangeKernel(queue, kq, 1, NULL, &g, &l, 0, NULL, NULL);
     clReleaseKernel(kq); clReleaseProgram(pq);
 
-    // softmax over cur_len elements
+    // 对 cur_len 个元素做 softmax
     softmax_fused(scores, probs, 1, cur_len);
 
-    // out_h[d] = sum_j probs[j] * V[j][d]  → [D]
+    // out_h[d] = sum_j probs[j] * V[j][d] → [D]
     const char *kpv = "\n"
     "__kernel void attn_v_inc(__global const float *P, __global const float *V,\n"
     "    __global float *O, const int D, const int Klen) {\n"
@@ -391,7 +391,7 @@ static void incremental_mha_head(cl_mem head_q, cl_mem cache_k, cl_mem cache_v,
 }
 
 // ============================================================
-// Extract one head from a single-token buffer [1, E] → [D]
+// 从单 token buffer [1, E] 中提取一个 head → [D]
 // head_buf[d] = qkv[offset_in_E + h*D + d]
 // ============================================================
 static void extract_head_single(cl_mem qkv, cl_mem head_buf, int h, int offset_in_E) {
@@ -416,7 +416,7 @@ static void extract_head_single(cl_mem qkv, cl_mem head_buf, int h, int offset_i
 }
 
 // ============================================================
-// Scatter one head into merged output [E]
+// 将一个 head 散射到合并输出 [E]
 // merged[h*D + d] = head[d]
 // ============================================================
 static void scatter_head_single(cl_mem head, cl_mem merged, int h) {
@@ -440,8 +440,8 @@ static void scatter_head_single(cl_mem head, cl_mem merged, int h) {
 }
 
 // ============================================================
-// Store K_h/V_h for one head into cache at position step_idx
-// Cache layout: [nhead * max_len * d_k]
+// 将一个 head 的 K_h/V_h 存入 cache 的位置 step_idx
+// Cache 布局：[nhead * max_len * d_k]
 // ============================================================
 static void cache_store(cl_mem src, cl_mem cache, int step_idx, int head_idx, int max_len) {
     int D = D_K;
@@ -468,9 +468,9 @@ static void cache_store(cl_mem src, cl_mem cache, int step_idx, int head_idx, in
 }
 
 // ============================================================
-// Full MHA for a single new token (self-attention, incremental)
-// x_norm: [1, E] (layernorm output)
-// Returns in tmp_out: [1, E] attention output
+// 单个新 token 的完整 MHA（自注意力，增量模式）
+// x_norm：[1, E]（layernorm 输出）
+// 在 tmp_out 中返回：[1, E] 注意力输出
 // ============================================================
 static void self_attn_incremental(LayerParams *L, cl_mem x_norm,
                                    cl_mem tmp_qkv, cl_mem tmp_attn,
@@ -483,7 +483,7 @@ static void self_attn_incremental(LayerParams *L, cl_mem x_norm,
     // Project QKV for one token: [1, E] × [E, 3E] → [1, 3E]
     linear(x_norm, L->w_qkv, L->b_qkv, tmp_qkv, 1, E, 3*E);
 
-    // Initialize merged output to zero
+    // 将合并输出初始化为零
     const char *kzero = "\n"
     "__kernel void zero_buf(__global float *x, const int n) {\n"
     "    int i = get_global_id(0); if (i < n) x[i] = 0.0f;\n"
@@ -506,12 +506,12 @@ static void self_attn_incremental(LayerParams *L, cl_mem x_norm,
         extract_head_single(tmp_qkv, head_k, h, E);       // K offset = E
         extract_head_single(tmp_qkv, head_v, h, 2*E);     // V offset = 2E
 
-        // Store K_h, V_h into cache at position step_idx (per-head layout)
+        // 将 K_h、V_h 存入 cache 的位置 step_idx（逐 head 布局）
         cache_store(head_k, cache->self_k, step_idx, h, max_len);
         cache_store(head_v, cache->self_v, step_idx, h, max_len);
 
-        // Attention: Q_h against all cached K/V with per-head offset
-        // head_h_offset = h * max_len * D  (per-head stride in flat cache)
+        // 注意力：Q_h 对所有缓存的 K/V，带逐 head 偏移
+        // head_h_offset = h * max_len * D（扁平缓存中的逐 head stride）
         {
             int head_off = h * max_len * D;
             float scale = 1.0f / sqrtf((float)D);
@@ -564,14 +564,14 @@ static void self_attn_incremental(LayerParams *L, cl_mem x_norm,
             clReleaseKernel(kv); clReleaseProgram(pv);
         }
 
-        // Scatter into merged
+        // 散射到合并输出
         scatter_head_single(head_q, tmp_attn, h);
     }
 }
 
 // ============================================================
-// Encoder MHA: standard multi-head attention for encoder (no causal mask)
-// Compiles kernels once, works for any seq_len
+// 编码器 MHA：编码器标准多头注意力（无 causal mask）
+// 编译一次 kernel，适用于任意 seq_len
 // ============================================================
 static void encoder_mha(cl_mem qkv, cl_mem out, int seq,
                          cl_mem head_q, cl_mem head_k, cl_mem head_v,
@@ -634,9 +634,9 @@ static void encoder_mha(cl_mem qkv, cl_mem out, int seq,
 }
 
 // ============================================================
-// Pre-compute cross-attention K,V from encoder output for all heads
-// encoder_out: [src_len, E]
-// cache->cross_k/cross_v: [nhead * src_len * d_k] (flat per-head storage)
+// 从编码器输出为所有 head 预计算交叉注意力 K、V
+// encoder_out：[src_len, E]
+// cache->cross_k/cross_v：[nhead * src_len * d_k]（扁平逐 head 存储）
 // ============================================================
 static void precompute_cross_kv(LayerParams *L, cl_mem encoder_out, int src_len,
                                  CrossAttnWeights *cw, LayerCache *cache) {
@@ -686,8 +686,8 @@ static void precompute_cross_kv(LayerParams *L, cl_mem encoder_out, int src_len,
 }
 
 // ============================================================
-// Cross-attention for one new token
-// x_norm: [1, E] (norm2 output)
+// 交叉注意力 for one new token
+// x_norm：[1, E]（norm2 输出）
 // ============================================================
 static void cross_attn_incremental(CrossAttnWeights *cw, cl_mem x_norm,
                                     cl_mem tmp_q, cl_mem tmp_out,
@@ -715,10 +715,10 @@ static void cross_attn_incremental(CrossAttnWeights *cw, cl_mem x_norm,
     clReleaseKernel(kz); clReleaseProgram(pz);
 
     for (int h = 0; h < H; h++) {
-        // Extract Q_h from Q projection
+        // 从 Q 投影中提取 Q_h
         extract_head_single(tmp_q, head_q, h, 0);
 
-        // Cross-attention: Q_h against cross K/V with per-head offset
+        // 交叉注意力: Q_h against cross K/V with per-head offset
         {
             int head_off = h * src_len * D;
             float scale = 1.0f / sqrtf((float)D);
@@ -779,7 +779,7 @@ static void cross_attn_incremental(CrossAttnWeights *cw, cl_mem x_norm,
 }
 
 // ============================================================
-// Main
+// 主函数
 // ============================================================
 int main(int argc, char **argv) {
     int max_new_tokens = 32;
@@ -797,7 +797,7 @@ int main(int argc, char **argv) {
     printf("Device: %s | CUs: %u\n\n", dev_name, cu);
     fflush(stdout);
 
-    // Load weights
+    // 加载权重
     printf("Loading weights...\n"); fflush(stdout);
     weights_open("/data/local/tmp/learningCL/model.bin");
 
@@ -816,7 +816,7 @@ int main(int argc, char **argv) {
     free(pe_host);
 
     printf("Loading encoder layers...\n"); fflush(stdout);
-    // Load encoder layers
+    // 加载编码器层
     LayerParams enc_layers[ENC_LAYERS];
     char pn[256];
     for (int i = 0; i < ENC_LAYERS; i++) {
@@ -837,7 +837,7 @@ int main(int argc, char **argv) {
 
     printf("Loading decoder layers...\n"); fflush(stdout);
     CrossAttnWeights cross_w[DEC_LAYERS];
-    // Load decoder layers
+    // 加载解码器层
     LayerParams dec_layers[DEC_LAYERS];
     for (int i = 0; i < DEC_LAYERS; i++) {
         LayerParams *L = &dec_layers[i];
@@ -872,7 +872,7 @@ int main(int argc, char **argv) {
     cl_mem dec_final_ln_b = load_weight("transformer.decoder.norm.bias");
     printf("Final norms loaded. Alloc scratch...\n"); fflush(stdout);
 
-    // Input: read source tokens from file
+    // 输入：从文件读取源 token
     printf("  Reading source tokens...\n"); fflush(stdout);
     int src_len = 0;
     int *src_tokens = NULL;
@@ -892,7 +892,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Scratch buffers for encoder (same as 16_assembly)
+    // 临时 buffer for encoder (same as 16_assembly)
     int n_elt_src = src_len * D_MODEL;
     int head_sz_src = src_len * D_K;
     int scores_sz_src = src_len * src_len;
@@ -910,25 +910,25 @@ int main(int argc, char **argv) {
     cl_mem d_src_tokens = clCreateBuffer(ctx, CL_MEM_READ_ONLY, src_len * sizeof(int), NULL, &(cl_int){0});
     clEnqueueWriteBuffer(queue, d_src_tokens, CL_TRUE, 0, src_len * sizeof(int), src_tokens, 0, NULL, NULL);
 
-    // ── ENCODER ──────────────────────────────────────────────
+    // ── 编码器 ──────────────────────────────────────────────
     printf("=== Encoder (%d layers, src_len=%d) ===\n", ENC_LAYERS, src_len);
     float embed_scale = sqrtf((float)D_MODEL);
     embed(embed_weight, d_src_tokens, tmp_attn, src_len, embed_scale);
     add_pe(tmp_attn, pe_table, src_len);
 
-    // Encoder layers (reuse the encoder_layer logic from 16_assembly — simplified inline here)
+    // 编码器层（复用 16_assembly 的 encoder_layer 逻辑 —— 此处简化为内联）
     for (int l = 0; l < ENC_LAYERS; l++) {
         LayerParams *L = &enc_layers[l];
         int E = D_MODEL;
         int n_elt = src_len * E;
-        // Self-attn
+        // 自注意力
         layernorm(tmp_attn, L->ln1_w, L->ln1_b, tmp_norm, src_len, E);
         linear(tmp_norm, L->w_qkv, L->b_qkv, tmp_qkv, src_len, E, 3*E);
-        // Full MHA (use helper, avoids recompiling kernels per-layer)
+        // 完整 MHA（使用辅助函数，避免每层重新编译 kernel）
         encoder_mha(tmp_qkv, tmp_norm, src_len, head_q, head_k, head_v, scores, probs);
         linear(tmp_norm, L->w_out, L->b_out, tmp_qkv, src_len, E, E);
         residual_add(tmp_attn, tmp_qkv, tmp_attn, n_elt);
-        // FFN
+        // 前馈网络
         layernorm(tmp_attn, L->ln2_w, L->ln2_b, tmp_norm, src_len, E);
         linear(tmp_norm, L->w1, L->b1, tmp_ff, src_len, E, D_FF);
         gelu_act(tmp_ff, tmp_ff, src_len * D_FF);
@@ -938,7 +938,7 @@ int main(int argc, char **argv) {
     layernorm(tmp_attn, final_ln_w, final_ln_b, encoder_out, src_len, D_MODEL);
     printf("  Encoder done.\n");
 
-    // ── INIT KV CACHES ───────────────────────────────────────
+    // ── 初始化 KV Cache ───────────────────────────────────────
     int max_len = MAX_SEQ;
     LayerCache caches[DEC_LAYERS];
     size_t cache_kv_bytes = (size_t)NHEAD * max_len * D_K * sizeof(float);
@@ -950,14 +950,14 @@ int main(int argc, char **argv) {
         caches[i].cross_v = clCreateBuffer(ctx, CL_MEM_READ_WRITE, cross_kv_bytes, NULL, &(cl_int){0});
     }
 
-    // Pre-compute cross-attention K,V for all decoder layers
+    // 为所有解码器层预计算交叉注意力 K、V
     printf("Precomputing cross-attention K,V...\n");
     for (int i = 0; i < DEC_LAYERS; i++) {
         precompute_cross_kv(&dec_layers[i], encoder_out, src_len, &cross_w[i], &caches[i]);
     }
     printf("  Cross K,V ready.\n");
 
-    // ── DECODE SCRATCH BUFFERS ───────────────────────────────
+    // ── 解码临时 Buffer ───────────────────────────────
     cl_mem dec_x       = clCreateBuffer(ctx, CL_MEM_READ_WRITE, D_MODEL * sizeof(float), NULL, &(cl_int){0});
     cl_mem dec_tmp_norm = clCreateBuffer(ctx, CL_MEM_READ_WRITE, D_MODEL * sizeof(float), NULL, &(cl_int){0});
     cl_mem dec_tmp_qkv  = clCreateBuffer(ctx, CL_MEM_READ_WRITE, 3 * D_MODEL * sizeof(float), NULL, &(cl_int){0});
@@ -972,18 +972,18 @@ int main(int argc, char **argv) {
     cl_mem dec_probs    = clCreateBuffer(ctx, CL_MEM_READ_WRITE, MAX_SEQ * sizeof(float), NULL, &(cl_int){0});
     cl_mem d_one_tok    = clCreateBuffer(ctx, CL_MEM_READ_ONLY, sizeof(int), NULL, &(cl_int){0});
 
-    // ── INCREMENTAL DECODE ──────────────────────────────────
+    // ── 增量解码 ──────────────────────────────────
     printf("\n=== Incremental Decode ===\n");
     int cur_tok = BOS_ID;
     int generated[256] = {0};
     int gen_count = 0;
 
     for (int step = 0; step < max_new_tokens; step++) {
-        // Embed current token with position = step
+        // 用当前位置嵌入当前 token
         clEnqueueWriteBuffer(queue, d_one_tok, CL_TRUE, 0, sizeof(int), &cur_tok, 0, NULL, NULL);
         embed(embed_weight, d_one_tok, dec_x, 1, embed_scale);
 
-        // Add positional encoding for position `step`
+        // 加位置编码 for position `step`
         {
             const char *kpe1 = "\n"
             "__kernel void add_pe1(__global float *x, __global const float *pe,\n"
@@ -1003,13 +1003,13 @@ int main(int argc, char **argv) {
             clReleaseKernel(kp); clReleaseProgram(pp);
         }
 
-        // Run decoder layers
+        // 运行解码器层
         for (int l = 0; l < DEC_LAYERS; l++) {
             LayerParams *L = &dec_layers[l];
             LayerCache *cache = &caches[l];
             int E = D_MODEL;
 
-            // Self-attention
+            // 自注意力
             layernorm(dec_x, L->ln1_w, L->ln1_b, dec_tmp_norm, 1, E);
             self_attn_incremental(L, dec_tmp_norm, dec_tmp_qkv, dec_tmp_attn,
                                    dec_head_q, dec_head_k, dec_head_v,
@@ -1018,7 +1018,7 @@ int main(int argc, char **argv) {
             linear(dec_tmp_attn, L->w_out, L->b_out, dec_tmp_q, 1, E, E);
             residual_add(dec_x, dec_tmp_q, dec_x, E);
 
-            // Cross-attention
+            // 交叉注意力
             layernorm(dec_x, L->ln2_w, L->ln2_b, dec_tmp_norm, 1, E);
             cross_attn_incremental(&cross_w[l], dec_tmp_norm,
                                     dec_tmp_q, dec_tmp_attn,
@@ -1027,7 +1027,7 @@ int main(int argc, char **argv) {
             linear(dec_tmp_attn, L->w_out_cross, L->b_out_cross, dec_tmp_q, 1, E, E);
             residual_add(dec_x, dec_tmp_q, dec_x, E);
 
-            // FFN
+            // 前馈网络
             layernorm(dec_x, L->ln3_w, L->ln3_b, dec_tmp_norm, 1, E);
             linear(dec_tmp_norm, L->w1, L->b1, dec_tmp_ff, 1, E, D_FF);
             gelu_act(dec_tmp_ff, dec_tmp_ff, D_FF);
@@ -1035,11 +1035,11 @@ int main(int argc, char **argv) {
             residual_add(dec_x, dec_tmp_norm, dec_x, E);
         }
 
-        // Final norm + output projection
+        // 最终 norm + 输出投影
         layernorm(dec_x, dec_final_ln_w, dec_final_ln_b, dec_tmp_norm, 1, D_MODEL);
         linear(dec_tmp_norm, embed_weight, output_bias, dec_logits, 1, D_MODEL, VOCAB_SIZE);
 
-        // Read logits, pick next token (greedy)
+        // 读取 logits，选择下一个 token（贪心）
         {
             float *h_logits = malloc(VOCAB_SIZE * sizeof(float));
             clEnqueueReadBuffer(queue, dec_logits, CL_TRUE, 0, VOCAB_SIZE * sizeof(float), h_logits, 0, NULL, NULL);
@@ -1072,7 +1072,7 @@ int main(int argc, char **argv) {
     printf("\n--- JSON ---\n");
     printf("{\"benchmark\":\"kv_cache\",\"src_len\":%d,\"gen_tokens\":%d}\n", src_len, gen_count);
 
-    // Cleanup
+    // 清理
     clReleaseMemObject(embed_weight); clReleaseMemObject(output_bias);
     clReleaseMemObject(pe_table); clReleaseMemObject(final_ln_w); clReleaseMemObject(final_ln_b);
     clReleaseMemObject(dec_final_ln_w); clReleaseMemObject(dec_final_ln_b);

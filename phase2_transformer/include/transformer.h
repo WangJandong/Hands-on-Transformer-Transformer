@@ -21,7 +21,7 @@
 // MHA: Q_weight + Q_bias + K_weight + K_bias + V_weight + V_bias + O_weight + O_bias
 //    = 4 * (d_model * d_model + d_model)
 #define T_MHA_PARAMS   (4 * (T_D_MODEL * T_D_MODEL + T_D_MODEL))
-// FFN: W1 + b1 + W2 + b2 = d_model*d_ff + d_ff + d_ff*d_model + d_model
+// 前馈网络: W1 + b1 + W2 + b2 = d_model*d_ff + d_ff + d_ff*d_model + d_model
 #define T_FFN_PARAMS   (T_D_MODEL * T_D_FF + T_D_FF + T_D_FF * T_D_MODEL + T_D_MODEL)
 // LayerNorm x2: each has gamma + beta = 2 * d_model
 #define T_NORM_PARAMS   (4 * T_D_MODEL)

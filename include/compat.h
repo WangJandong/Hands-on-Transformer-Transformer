@@ -1,15 +1,15 @@
-// Platform abstraction: macOS (OpenCL 1.2, Apple framework) vs Android (OpenCL 3.0, Khronos)
-// Include this instead of <CL/cl.h> in all source files.
+// 平台抽象：macOS（OpenCL 1.2，Apple framework）vs Android（OpenCL 3.0，Khronos）
+// 在所有源文件中用此头文件替代 <CL/cl.h>。
 
 #ifndef COMPAT_H
 #define COMPAT_H
 
 #ifdef __APPLE__
-    // macOS: use deprecated Apple OpenCL framework (1.2 only)
+    // macOS：使用已弃用的 Apple OpenCL framework（仅 1.2）
     #define CL_USE_DEPRECATED_OPENCL_1_2_APIS
     #include <OpenCL/cl.h>
 
-    // OpenCL 2.0+ types not in Apple's 1.2 (or with different values)
+    // OpenCL 2.0+ 类型在 Apple 1.2 中不存在（或值不同）
     typedef cl_int   cl_queue_properties;
     #ifndef CL_QUEUE_PROPERTIES
     #define CL_QUEUE_PROPERTIES        0x1093
@@ -18,11 +18,11 @@
     #define CL_QUEUE_PROFILING_ENABLE  (1 << 1)
     #endif
 
-    // Backport clCreateCommandQueueWithProperties
+    // 反向移植 clCreateCommandQueueWithProperties
     static inline cl_command_queue clCreateCommandQueueWithProperties(
         cl_context ctx, cl_device_id dev,
         cl_queue_properties *props, cl_int *errcode_ret) {
-        // Always enable profiling for dev parity with Android
+        // 始终启用 profiling 以与 Android 保持开发一致
         cl_int err;
         cl_command_queue q =
             clCreateCommandQueue(ctx, dev, CL_QUEUE_PROFILING_ENABLE, &err);
@@ -30,10 +30,10 @@
         return q;
     }
 
-    // Backport clCreateProgramWithIL (not present in 1.2)
+    // 反向移植 clCreateProgramWithIL（1.2 中不存在）
     #define CL_PROGRAM_IL 0x1
 
-    // Profiling may not work on Apple GPU; helper returns -1 if broken
+    // Apple GPU 上 profiling 可能不生效；若异常则返回 -1
     static inline double cl_event_duration_ms(cl_event evt) {
         cl_ulong start, end;
         clGetEventProfilingInfo(evt, CL_PROFILING_COMMAND_START,
@@ -44,10 +44,10 @@
     }
 
 #else
-    // Android / Linux: standard Khronos OpenCL headers
+    // Android / Linux：标准 Khronos OpenCL 头文件
     #include <CL/cl.h>
 
-    // Profiling helper (always works on Android)
+    // Profiling 辅助函数（Android 上始终可用）
     static inline double cl_event_duration_ms(cl_event evt) {
         cl_ulong start, end;
         clGetEventProfilingInfo(evt, CL_PROFILING_COMMAND_START,
